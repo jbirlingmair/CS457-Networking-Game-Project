@@ -6,11 +6,10 @@
 # Application Messages
 | Message Type | Direction | Purpose & Description |
 | --- | --- | --- |
-| `CONNECT` | Client -> Server | Client requests to connect to server with match ID/password. |
-| `CONN_WAIT` | Server -> Client | Server tells client that the server is waiting for the other player to connect. |
-| `CONN_CONFIRM` | Server -> Client | Server tells client that the server has received another player, and that it needs a number between 1 and 10 to tell who goes first. |
-| `PLAYER_NUMBER ` | Client -> Server | Client tells server which number the player guessed. |
-| `GAME_START` | Server -> Client | The server informs the client of the initial game state and who goes first. |
+| `CONNECT` | Client -> Server | Client requests to join using a five-digit string match ID. The first client sets the server's waiting match ID; the second must submit the same ID. |
+| `CONN_WAIT` | Server -> Client | Server confirms the match ID and tells the first client it is waiting for the other player. |
+| `CONN_CONFIRM` | Server -> Client | Server confirms that both clients joined the same match. |
+| `GAME_START` | Server -> Client | The server informs both clients that ship placement begins; Player 2 will take the first turn after both fleets are placed. |
 | `PLACE_SHIP` | Client -> Server | The client tells the server the coordinates and orientation, and which ship, the player has placed. |
 | `PLACE_ACCEPTED` | Server -> Client | The server confirms that a ship placement is valid and reports the player's remaining ships. |
 | `SHIPS_PLACED` | Server -> Client | The server tells the client that all ships for both players have been placed and the game will begin. |
@@ -26,7 +25,7 @@
   "packet_type": "CONNECT",
   "player_id": "AAAAFFFF",
   "contents": {
-    "match_id": 123456,
+    "match_id": "01234"
   },
   "timestamp": 1800000000 
 }

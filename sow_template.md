@@ -24,9 +24,7 @@
 
 ### 1.2 Core Game Rules \& Win/Draw Conditions
 
-* **Turn Mechanics:** At the start of the game, the server selects a random number from 1-10. It then asks the two players to guess the number between 1 and 10. Each player gets exactly only message, the server ignores any additional guesses. The player whose guess is closest to the server's number gets to go first. If both players choose the same number, the server makes a hash of each player's packet, taking the last digit of the hash as the player's number. The number closest to the server's number wins. If there is still a tie, the server goes down the hash until there is a difference in numbers.
-Here, the players place their ships on their board. The game starts once both player's ships are all in position.
-From there, the first player chooses a tile to shoot at, then the second player chooses. This is one round.
+* **Turn Mechanics:** The first client to connect sets a five-digit match ID. The second client must enter that same ID to join the match. After both players place all their ships, Player 2 takes the first turn, and the players alternate turns.
 * **Victory Condition:** Once the round starts, it continues until one player's ships' tiles are all "hit." This player loses and the other player wins.
 * **Draw/Tie Condition:** The game ends immediately upon all of one's ships being sunk. As this is turn based and sequential within the round, this means exactly one player can get to the winning condition at a time. There will not be any draws.
 

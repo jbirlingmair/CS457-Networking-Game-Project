@@ -24,6 +24,7 @@ class BattleshipClient:
         self.port = port
         self.sock: Optional[socket.socket] = None
         self.receive_buffer = bytearray()
+        self.match_id: Optional[str] = None
         self.player_id: Optional[int] = None
         self.phase = "CONNECTING"
         self.board = [["~" for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
@@ -39,7 +40,7 @@ class BattleshipClient:
             "timestamp": int(time.time()),
         }
 
-    def connect(self) -> bool:
+    def connect(self, match_id: str) -> bool:
         try:
             resolved_ip = socket.gethostbyname(self.host)
         except socket.gaierror:
@@ -59,8 +60,19 @@ class BattleshipClient:
             print(f"[ERROR] Unable to connect to {resolved_ip}:{self.port}: {exc}")
             return False
 
-        self.send_packet("CONNECT", {"match_id": 123456})
+        self.match_id = match_id
+        self.send_packet("CONNECT", {"match_id": match_id})
         return True
+
+    def prompt_match_id(self) -> Optional[str]:
+        while True:
+            try:
+                match_id = input("Enter 5-digit match ID: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            if len(match_id) == 5 and all("0" <= digit <= "9" for digit in match_id):
+                return match_id
+            print("[ERROR] Match ID must be exactly five digits.")
 
     def send_packet(self, packet_type: str, contents: object = None) -> None:
         if self.sock is None:
@@ -236,7 +248,10 @@ class BattleshipClient:
         sunk = contents.get("sunk_ships", [])
         if sunk:
             print(f"Sunk: {', '.join(sunk)}")
-        print("Waiting for Player 2..." if active != self.player_id else "Your Turn")
+        if active == self.player_id:
+            print("Your Turn")
+        elif isinstance(active, int):
+            print(f"Waiting for Player {active + 1}...")
         self.print_board()
 
     def show_game_over(self, packet: dict) -> None:
@@ -250,11 +265,14 @@ class BattleshipClient:
         print(f"Reason: {reason}")
 
     def run(self) -> int:
-        if not self.connect():
-            return 1
-
-        print(f"Connected to {self.host}:{self.port}")
         try:
+            match_id = self.prompt_match_id()
+            if match_id is None:
+                return 0
+            if not self.connect(match_id):
+                return 1
+
+            print(f"Connected to {self.host}:{self.port}")
             while True:
                 packet = self.receive_packet()
                 if packet is None:
@@ -264,26 +282,12 @@ class BattleshipClient:
 
                 if packet_type == "CONN_WAIT":
                     self.player_id = contents.get("player_id", self.player_id)
-                    print("Waiting for Player 2...")
+                    print(f"Waiting for Player 2 to join match {self.match_id}...")
 
                 elif packet_type == "CONN_CONFIRM":
                     if isinstance(contents.get("player_id"), int):
                         self.player_id = contents["player_id"]
-                    print("Both players connected.")
-                    print("Choose a number from 1 to 10.")
-                    try:
-                        number_text = input("  Player number: ").strip()
-                        number = int(number_text)
-                    except (EOFError, KeyboardInterrupt):
-                        self.disconnect()
-                        return 0
-                    except ValueError:
-                        print("[ERROR] Number must be an integer from 1 to 10.")
-                        continue
-                    if not 1 <= number <= 10:
-                        print("[ERROR] Number must be from 1 to 10.")
-                        continue
-                    self.send_packet("PLAYER_NUMBER", {"number": number})
+                    print(f"Both players joined match {contents.get('match_id')}.")
 
                 elif packet_type == "GAME_START":
                     self.phase = "SHIP_PLACEMENT"
@@ -300,10 +304,15 @@ class BattleshipClient:
                         if not self.play_turn():
                             continue
                     else:
-                        print("Waiting for Player 2...")
+                        if isinstance(self.active_player, int):
+                            print(f"Player {self.active_player + 1} takes the first turn.")
+                            print(f"Waiting for Player {self.active_player + 1}...")
 
                 elif packet_type == "TURN_RESULT":
                     self.show_turn_result(packet)
+                    if self.active_player == self.player_id:
+                        if not self.play_turn():
+                            continue
 
                 elif packet_type == "GAME_OVER":
                     self.show_game_over(packet)
@@ -311,7 +320,16 @@ class BattleshipClient:
                     return 0
 
                 elif packet_type == "ERROR":
-                    print(f"[ERROR] {contents.get('message', 'Unknown server error')}")
+                    message = contents.get("message", "Unknown server error")
+                    print(f"[ERROR] {message}")
+                    if self.player_id is None and contents.get("retryable") is True:
+                        match_id = self.prompt_match_id()
+                        if match_id is None:
+                            return 0
+                        self.match_id = match_id
+                        self.send_packet("CONNECT", {"match_id": match_id})
+                    elif self.player_id is None:
+                        return 1
 
                 else:
                     print(f"[ERROR] Unexpected packet type: {packet_type}")

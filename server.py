@@ -1,9 +1,7 @@
 # Battleship game server
 
 import argparse
-import hashlib
 import json
-import random
 import selectors
 import socket
 import sys
@@ -46,8 +44,7 @@ class GameServer:
         self.players: Dict[int, socket.socket] = {}
         self.boards: Dict[int, Board] = {0: Board(), 1: Board()}
         self.placed_ships: Dict[int, Set[str]] = {0: set(), 1: set()}
-        self.numbers: Dict[int, int] = {}
-        self.secret_number = random.randint(1, 10)
+        self.match_id: Optional[str] = None
         self.active_player: Optional[int] = None
         self.listening_socket: Optional[socket.socket] = None
 
@@ -84,35 +81,12 @@ class GameServer:
         print(f"Battleship server listening on {HOST}:{self.port}")
 
     def accept(self, listening: socket.socket) -> None:
-        if len(self.players) >= 2:
-            conn, addr = listening.accept()
-            conn.setblocking(False)
-            data = Connection(addr)
-            self.connections[conn] = data
-            self.selector.register(conn, selectors.EVENT_READ | selectors.EVENT_WRITE, data=data)
-            self.send_error(conn, "Match is full")
-            return
-
         conn, addr = listening.accept()
         conn.setblocking(False)
-        player_index = 0 if 0 not in self.players else 1
-        data = Connection(addr=addr, player_index=player_index)
+        data = Connection(addr=addr)
         self.connections[conn] = data
-        self.players[player_index] = conn
         self.selector.register(conn, selectors.EVENT_READ | selectors.EVENT_WRITE, data=data)
-        print(f"Player {player_index + 1} connected from {addr}")
-
-        if len(self.players) == 1:
-            self.state = "WAITING_FOR_PLAYERS"
-            self.send_packet(conn, "CONN_WAIT", {"match_id": 123456, "player_id": player_index})
-        else:
-            self.state = "NUMBER_SELECTION"
-            self.secret_number = random.randint(1, 10)
-            contents = {"match_id": 123456, "minimum": 1, "maximum": 10, "secret_status": "selected"}
-            for index, player_socket in self.players.items():
-                player_contents = dict(contents)
-                player_contents["player_id"] = index
-                self.send_packet(player_socket, "CONN_CONFIRM", player_contents)
+        print(f"Connection opened from {addr}; awaiting match ID")
 
     def close_connection(self, sock: socket.socket) -> None:
         connection = self.connections.get(sock)
@@ -145,17 +119,28 @@ class GameServer:
             self.reset_match(keep_connections=True)
 
     def reset_match(self, keep_connections: bool = True) -> None:
-        self.state = "WAITING_FOR_PLAYERS" if len(self.players) > 0 else "WAITING_FOR_PLAYERS"
+        self.state = "WAITING_FOR_PLAYERS"
         self.boards = {0: Board(), 1: Board()}
         self.placed_ships = {0: set(), 1: set()}
-        self.numbers = {}
         self.active_player = None
-        self.secret_number = random.randint(1, 10)
+
+        if keep_connections:
+            remaining = [sock for sock in self.players.values() if sock in self.connections]
+            self.players.clear()
+            if remaining:
+                sock = remaining[0]
+                self.players[0] = sock
+                self.connections[sock].player_index = 0
+            else:
+                self.match_id = None
 
         if keep_connections and len(self.players) == 1:
             player_index, sock = next(iter(self.players.items()))
             if sock in self.connections:
-                self.send_packet(sock, "CONN_WAIT", {"match_id": 123456, "player_id": player_index})
+                self.send_packet(sock, "CONN_WAIT", {
+                    "match_id": self.match_id,
+                    "player_id": player_index,
+                })
 
     def receive(self, key: selectors.SelectorKey, mask: int) -> None:
         sock = key.fileobj
@@ -215,11 +200,15 @@ class GameServer:
             self.close_connection(sock)
             return
 
-        if packet_type == "CONNECT":
+        if connection.player_index is None:
+            if packet_type == "CONNECT":
+                self.handle_connect(sock, connection, contents)
+            else:
+                self.send_error(sock, "Send CONNECT with a five-digit match ID first")
             return
 
-        if packet_type == "PLAYER_NUMBER":
-            self.handle_player_number(sock, connection, contents)
+        if packet_type == "CONNECT":
+            self.send_error(sock, "This connection has already joined a match")
         elif packet_type == "PLACE_SHIP":
             self.handle_place_ship(sock, connection, contents)
         elif packet_type == "PLAYER_TURN":
@@ -227,65 +216,66 @@ class GameServer:
         else:
             self.send_error(sock, f"Unexpected packet type '{packet_type}' in state '{self.state}'")
 
-    def handle_player_number(self, sock: socket.socket, connection: Connection, contents: dict) -> None:
-        if self.state != "NUMBER_SELECTION":
-            self.send_error(sock, "PLAYER_NUMBER is not valid now")
-            return
-        if connection.player_index is None:
-            self.send_error(sock, "Player is not registered")
-            return
-
-        player_index = connection.player_index
-        if player_index in self.numbers:
-            self.send_error(sock, "A number has already been submitted")
-            return
-
-        try:
-            number = int(contents.get("number"))
-        except (TypeError, ValueError):
-            self.send_error(sock, "Number must be an integer from 1 to 10")
-            return
-        if not 1 <= number <= 10:
-            self.send_error(sock, "Number must be from 1 to 10")
+    def handle_connect(
+        self,
+        sock: socket.socket,
+        connection: Connection,
+        contents: dict,
+    ) -> None:
+        match_id = contents.get("match_id")
+        if (
+            not isinstance(match_id, str)
+            or len(match_id) != 5
+            or not all("0" <= digit <= "9" for digit in match_id)
+        ):
+            self.send_packet(sock, "ERROR", {
+                "message": "Match ID must be exactly five digits",
+                "retryable": True,
+            })
             return
 
-        self.numbers[player_index] = number
-        if len(self.numbers) < 2:
-            self.send_packet(sock, "CONN_WAIT", {"match_id": 123456, "status": "waiting for number"})
+        if len(self.players) >= 2:
+            self.send_packet(sock, "ERROR", {
+                "message": "Match is full",
+                "retryable": False,
+            })
             return
 
-        first_player = self.choose_first_player()
-        self.active_player = first_player
+        if self.match_id is None:
+            self.match_id = match_id
+        elif match_id != self.match_id:
+            self.send_packet(sock, "ERROR", {
+                "message": "Match ID does not match the waiting game",
+                "retryable": True,
+            })
+            return
+
+        player_index = 0 if 0 not in self.players else 1
+        connection.player_index = player_index
+        self.players[player_index] = sock
+        print(f"Player {player_index + 1} joined match {self.match_id} from {connection.addr}")
+
+        if len(self.players) == 1:
+            self.state = "WAITING_FOR_PLAYERS"
+            self.send_packet(sock, "CONN_WAIT", {
+                "match_id": self.match_id,
+                "player_id": player_index,
+            })
+            return
+
         self.state = "SHIP_PLACEMENT"
+        self.active_player = 1
+        for index, player_socket in self.players.items():
+            self.send_packet(player_socket, "CONN_CONFIRM", {
+                "match_id": self.match_id,
+                "player_id": index,
+            })
         self.broadcast("GAME_START", {
             "board_size": BOARD_SIZE,
-            "active_player": first_player,
+            "active_player": self.active_player,
             "ships": [{"name": name, "length": length} for name, length in SHIPS],
-            "message": "Place all ships",
+            "message": "Place all ships; Player 2 takes the first turn",
         })
-
-    def choose_first_player(self) -> int:
-        distances = {
-            index: abs(number - self.secret_number)
-            for index, number in self.numbers.items()
-        }
-        lowest = min(distances.values())
-        closest = [index for index, distance in distances.items() if distance == lowest]
-        if len(closest) == 1:
-            return closest[0]
-
-        for packet_index in range(10):
-            digests = {
-                index: int(hashlib.sha256(
-                    f"{index}:{self.numbers[index]}:{packet_index}".encode("utf-8")
-                ).hexdigest()[-1], 16)
-                for index in closest
-            }
-            largest = max(digests.values())
-            finalists = [index for index, digest in digests.items() if digest == largest]
-            if len(finalists) == 1:
-                return finalists[0]
-        return sorted(closest)[0]
 
     def handle_place_ship(self, sock: socket.socket, connection: Connection, contents: dict) -> None:
         if self.state != "SHIP_PLACEMENT":
