@@ -1,24 +1,22 @@
 ```mermaid
 flowchart TD
     A[Server starts] -->|Server started and listening| B(Waiting for players)
-    B -->|CONNECT| C[Wait for other player]
+    B -->|First CONNECT sets five-digit match ID| C[Wait for matching player]
+    C -->|Mismatched ID: ERROR; allow retry| C
+    C -->|Second CONNECT has same match ID| F[Server waits for ship placements]
     C -->|DISCONNECT| B
-    C -->|CONN_CONFIRM| D[Wait for num]
-    D -->|PLAYER_NUMBER| E[Server gets numbers]
-    D -->|DISCONNECT| B
-    E -->|GAME_START| F[Server waits for ship placements]
-    E -->|DISCONNECT| B
+    F -->|GAME_START| F
+    F -->|DISCONNECT| B
     F -->|PLACE_SHIP| G[Board updated]
     G -->|PLACE_SHIP| G
     G -->|ERROR| G
-    G -->|SHIPS_PLACED| H[Wait for guesses]
-    H -->|PLAYER_TURN| I[Hit or miss]
-    I -->|TURN_RESULT| H
+    G -->|Both fleets placed; Player 2 active| H[Wait for guesses]
+    H -->|PLAYER_TURN from active player| I[Hit or miss]
+    I -->|TURN_RESULT; switch active player| H
     I -->|ERROR| H
-    H -->|GAME_OVER| J[Game is over]
+    H -->|All ships sunk| J[Game is over]
     J --> B
-    F -->|DISCONNECT| DIS[Disconnected]
-    DIS -->|No re CONNECT| J
-    G-->|DISCONNECT| DIS
-    H-->|DISCONNECT| DIS
+    G -->|DISCONNECT| DIS[Disconnected]
+    H -->|DISCONNECT| DIS
+    DIS -->|Notify remaining player; reset waiting match| B
 ```
