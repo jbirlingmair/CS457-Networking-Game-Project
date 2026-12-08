@@ -24,10 +24,12 @@ class BattleshipClient:
         self.port = port
         self.sock: Optional[socket.socket] = None
         self.receive_buffer = bytearray()
+        self.connection_lost = False
         self.match_id: Optional[str] = None
         self.player_id: Optional[int] = None
         self.phase = "CONNECTING"
-        self.board = [["~" for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
+        self.own_board = [["~" for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
+        self.guess_board = [["~" for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
         self.ship_locations: Dict[str, list[tuple[int, int]]] = {}
         self.placed_ship_names: set[str] = set()
         self.active_player: Optional[int] = None
@@ -61,8 +63,11 @@ class BattleshipClient:
             return False
 
         self.match_id = match_id
-        self.send_packet("CONNECT", {"match_id": match_id})
-        return True
+        if self.send_packet("CONNECT", {"match_id": match_id}):
+            return True
+        sock.close()
+        self.sock = None
+        return False
 
     def prompt_match_id(self) -> Optional[str]:
         while True:
@@ -74,11 +79,18 @@ class BattleshipClient:
                 return match_id
             print("[ERROR] Match ID must be exactly five digits.")
 
-    def send_packet(self, packet_type: str, contents: object = None) -> None:
+    def send_packet(self, packet_type: str, contents: object = None) -> bool:
         if self.sock is None:
             raise RuntimeError("Client socket is not connected")
         payload = json.dumps(self.packet(packet_type, contents), separators=(",", ":")).encode("utf-8") + b"\n"
-        self.sock.sendall(payload)
+        try:
+            self.sock.sendall(payload)
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            print(f"\n[ERROR] Unable to send to server: {exc}")
+            print("[INFO] Restart the client and use the same match ID within 90 seconds to resume.")
+            self.connection_lost = True
+            return False
+        return True
 
     def receive_packet(self) -> Optional[dict]:
         if self.sock is None:
@@ -88,9 +100,13 @@ class BattleshipClient:
                 data = self.sock.recv(4096)
             except (ConnectionResetError, BrokenPipeError, socket.timeout, OSError) as exc:
                 print(f"\n[ERROR] Server connection failed: {exc}")
+                print("[INFO] Restart the client and use the same match ID within 90 seconds to resume.")
+                self.connection_lost = True
                 return None
             if not data:
                 print("\n[ERROR] Server closed the connection")
+                print("[INFO] Restart the client and use the same match ID within 90 seconds to resume.")
+                self.connection_lost = True
                 return None
             self.receive_buffer.extend(data)
 
@@ -106,6 +122,87 @@ class BattleshipClient:
             return None
         return packet
 
+    def receive_game_packet(self) -> Optional[dict]:
+        while True:
+            packet = self.receive_packet()
+            if packet is None:
+                return None
+            packet_type = packet.get("packet_type")
+            contents = packet.get("contents", {})
+            if packet_type == "OPPONENT_DISCONNECTED":
+                print(
+                    f"\n[INFO] Player {contents.get('player_id', '?') + 1 if isinstance(contents.get('player_id'), int) else '?'} "
+                    f"disconnected. Waiting up to {contents.get('reconnect_timeout', 90)} seconds for reconnection."
+                )
+                continue
+            if packet_type == "OPPONENT_RECONNECTED":
+                print("\n[INFO] Your opponent reconnected. The match is resuming.")
+                continue
+            return packet
+
+    def restore_player_state(self, contents: dict) -> None:
+        for placement in contents.get("placed_ships", []):
+            if not isinstance(placement, dict):
+                continue
+            ship_name = placement.get("ship")
+            coordinates = placement.get("coordinates")
+            orientation = placement.get("orientation")
+            if (
+                not isinstance(ship_name, str)
+                or ship_name not in dict(SHIPS)
+                or not isinstance(coordinates, dict)
+                or orientation not in ("horizontal", "vertical")
+            ):
+                continue
+            row, col = coordinates.get("row"), coordinates.get("col")
+            if not isinstance(row, int) or not isinstance(col, int):
+                continue
+            ship_length = dict(SHIPS)[ship_name]
+            cells = []
+            for offset in range(ship_length):
+                ship_row = row + offset if orientation == "vertical" else row
+                ship_col = col + offset if orientation == "horizontal" else col
+                if not (0 <= ship_row < BOARD_SIZE and 0 <= ship_col < BOARD_SIZE):
+                    break
+                cells.append((ship_row, ship_col))
+            if len(cells) != ship_length:
+                continue
+            for ship_row, ship_col in cells:
+                self.own_board[ship_row][ship_col] = "S"
+            self.ship_locations[ship_name] = cells
+            self.placed_ship_names.add(ship_name)
+
+        for guess in contents.get("previous_guesses", []):
+            if not isinstance(guess, dict):
+                continue
+            row, col = guess.get("row"), guess.get("col")
+            if (
+                isinstance(row, int)
+                and isinstance(col, int)
+                and 0 <= row < BOARD_SIZE
+                and 0 <= col < BOARD_SIZE
+            ):
+                self.guess_board[row][col] = "X" if guess.get("result") == "hit" else "o"
+
+        for shot in contents.get("incoming_shots", []):
+            if not isinstance(shot, dict):
+                continue
+            row, col = shot.get("row"), shot.get("col")
+            if (
+                isinstance(row, int)
+                and isinstance(col, int)
+                and 0 <= row < BOARD_SIZE
+                and 0 <= col < BOARD_SIZE
+            ):
+                self.own_board[row][col] = "X" if shot.get("result") == "hit" else "o"
+
+    def show_reconnect_expired(self, packet: dict) -> None:
+        message = packet.get("contents", {}).get(
+            "message",
+            "The reconnect window expired; this match has ended.",
+        )
+        print(f"\n[INFO] {message}")
+
     def parse_coordinate(self, text: str) -> Optional[tuple[int, int]]:
         text = text.strip().upper()
         if not text:
@@ -118,15 +215,31 @@ class BattleshipClient:
         col = int(match.group(2)) - 1
         return row, col
 
-    def print_board(self) -> None:
-        print("    " + " ".join(f"{col + 1:2}" for col in range(BOARD_SIZE)))
+    def board_lines(self, board: list[list[str]]) -> list[str]:
+        lines = ["    " + " ".join(f"{col + 1:2}" for col in range(BOARD_SIZE))]
         for row in range(BOARD_SIZE):
-            print(f"{chr(65 + row):>2}  " + " ".join(f"{cell:>2}" for cell in self.board[row]))
+            lines.append(
+                f"{chr(65 + row):>2}  "
+                + " ".join(f"{cell:>2}" for cell in board[row])
+            )
+        return lines
+
+    def print_board(self, title: str, board: list[list[str]]) -> None:
+        print(title)
+        print("Legend: ~ water, S ship, X hit, o miss")
+        for line in self.board_lines(board):
+            print(line)
+
+    def print_game_boards(self) -> None:
+        self.print_board("YOUR FLEET", self.own_board)
+        print()
+        self.print_board("YOUR GUESSES", self.guess_board)
 
     def place_ships(self) -> bool:
         self.phase = "SHIP_PLACEMENT"
         print("\nPlace your ships.")
         print("Coordinates use row/column notation such as A1 or L12.")
+        self.print_board("Your Fleet", self.own_board)
 
         for ship_name, ship_length in SHIPS:
             if ship_name in self.placed_ship_names:
@@ -149,13 +262,17 @@ class BattleshipClient:
                     continue
 
                 row, col = coordinate
-                self.send_packet("PLACE_SHIP", {
+                if not self.send_packet("PLACE_SHIP", {
                     "ship": ship_name,
                     "coordinates": {"row": row, "col": col},
                     "orientation": orientation,
-                })
-                response = self.receive_packet()
+                }):
+                    return False
+                response = self.receive_game_packet()
                 if response is None:
+                    return False
+                if response.get("packet_type") == "MATCH_EXPIRED":
+                    self.show_reconnect_expired(response)
                     return False
 
                 packet_type = response.get("packet_type")
@@ -169,10 +286,11 @@ class BattleshipClient:
                         ship_row = row + offset if orientation == "vertical" else row
                         ship_col = col + offset if orientation == "horizontal" else col
                         ship_cells.append((ship_row, ship_col))
-                        self.board[ship_row][ship_col] = "S"
+                        self.own_board[ship_row][ship_col] = "S"
                     self.ship_locations[ship_name] = ship_cells
                     self.placed_ship_names.add(ship_name)
                     print(f"Placed {ship_name}.")
+                    self.print_board("Your Fleet", self.own_board)
                     break
                 if packet_type == "SHIPS_PLACED":
                     self.placed_ship_names.add(ship_name)
@@ -205,13 +323,17 @@ class BattleshipClient:
                 print("[ERROR] Invalid coordinate. Use a value from A1 to L12.")
                 continue
             row, col = coordinate
-            self.send_packet("PLAYER_TURN", {
+            if not self.send_packet("PLAYER_TURN", {
                 "coordinates": {"row": row, "col": col},
-            })
-            response = self.receive_packet()
+            }):
+                return False
+            response = self.receive_game_packet()
             if response is None:
                 return False
             packet_type = response.get("packet_type")
+            if packet_type == "MATCH_EXPIRED":
+                self.show_reconnect_expired(response)
+                return False
             if packet_type == "ERROR":
                 message = response.get("contents", {}).get("message", "Invalid guess")
                 print(f"[ERROR] {message}")
@@ -234,10 +356,17 @@ class BattleshipClient:
         active = contents.get("active_player")
         self.active_player = active
 
-        if isinstance(row, int) and isinstance(col, int):
+        if (
+            isinstance(row, int)
+            and isinstance(col, int)
+            and 0 <= row < BOARD_SIZE
+            and 0 <= col < BOARD_SIZE
+        ):
             mark = "X" if result == "hit" else "o"
             if shooter == self.player_id:
-                self.board[row][col] = mark
+                self.guess_board[row][col] = mark
+            elif isinstance(shooter, int):
+                self.own_board[row][col] = mark
 
         print(
             f"Player {shooter + 1 if isinstance(shooter, int) else '?'} "
@@ -252,7 +381,7 @@ class BattleshipClient:
             print("Your Turn")
         elif isinstance(active, int):
             print(f"Waiting for Player {active + 1}...")
-        self.print_board()
+        self.print_game_boards()
 
     def show_game_over(self, packet: dict) -> None:
         contents = packet.get("contents", {})
@@ -263,6 +392,7 @@ class BattleshipClient:
         else:
             print("\nGAME OVER: You lose.")
         print(f"Reason: {reason}")
+        self.print_game_boards()
 
     def run(self) -> int:
         try:
@@ -282,7 +412,11 @@ class BattleshipClient:
 
                 if packet_type == "CONN_WAIT":
                     self.player_id = contents.get("player_id", self.player_id)
-                    print(f"Waiting for Player 2 to join match {self.match_id}...")
+                    waiting_for = 1 if self.player_id == 1 else 2
+                    print(
+                        f"Waiting for Player {waiting_for} to join "
+                        f"match {self.match_id}..."
+                    )
 
                 elif packet_type == "CONN_CONFIRM":
                     if isinstance(contents.get("player_id"), int):
@@ -292,17 +426,19 @@ class BattleshipClient:
                 elif packet_type == "GAME_START":
                     self.phase = "SHIP_PLACEMENT"
                     self.active_player = contents.get("active_player")
+                    self.restore_player_state(contents)
                     if not self.place_ships():
-                        return 0
+                        return 1 if self.connection_lost else 0
 
                 elif packet_type == "SHIPS_PLACED":
                     self.phase = "PLAYING"
                     self.active_player = contents.get("active_player")
+                    self.restore_player_state(contents)
                     print("\nAll ships are placed. The game begins.")
-                    self.print_board()
+                    self.print_game_boards()
                     if self.active_player == self.player_id:
                         if not self.play_turn():
-                            continue
+                            return 1 if self.connection_lost else 0
                     else:
                         if isinstance(self.active_player, int):
                             print(f"Player {self.active_player + 1} takes the first turn.")
@@ -312,10 +448,26 @@ class BattleshipClient:
                     self.show_turn_result(packet)
                     if self.active_player == self.player_id:
                         if not self.play_turn():
-                            continue
+                            return 1 if self.connection_lost else 0
 
                 elif packet_type == "GAME_OVER":
                     self.show_game_over(packet)
+                    self.disconnect()
+                    return 0
+
+                elif packet_type == "OPPONENT_DISCONNECTED":
+                    player_id = contents.get("player_id")
+                    player_name = player_id + 1 if isinstance(player_id, int) else "?"
+                    print(
+                        f"\n[INFO] Player {player_name} disconnected. "
+                        f"Waiting up to {contents.get('reconnect_timeout', 90)} seconds for reconnection."
+                    )
+
+                elif packet_type == "OPPONENT_RECONNECTED":
+                    print("\n[INFO] Your opponent reconnected. The match is resuming.")
+
+                elif packet_type == "MATCH_EXPIRED":
+                    self.show_reconnect_expired(packet)
                     self.disconnect()
                     return 0
 
@@ -327,7 +479,8 @@ class BattleshipClient:
                         if match_id is None:
                             return 0
                         self.match_id = match_id
-                        self.send_packet("CONNECT", {"match_id": match_id})
+                        if not self.send_packet("CONNECT", {"match_id": match_id}):
+                            return 1
                     elif self.player_id is None:
                         return 1
 

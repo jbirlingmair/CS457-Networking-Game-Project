@@ -5,6 +5,7 @@ import json
 import selectors
 import socket
 import sys
+import time
 import types
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, Optional, Set, Tuple
@@ -12,6 +13,7 @@ from typing import Dict, Iterable, Optional, Set, Tuple
 
 HOST = "0.0.0.0"
 BOARD_SIZE = 12
+RECONNECT_TIMEOUT = 90
 SHIPS = (
     ("Carrier", 5),
     ("Battleship", 4),
@@ -42,6 +44,7 @@ class GameServer:
         self.state = "WAITING_FOR_PLAYERS"
         self.connections: Dict[socket.socket, Connection] = {}
         self.players: Dict[int, socket.socket] = {}
+        self.disconnected_players: Dict[int, float] = {}
         self.boards: Dict[int, Board] = {0: Board(), 1: Board()}
         self.placed_ships: Dict[int, Set[str]] = {0: set(), 1: set()}
         self.match_id: Optional[str] = None
@@ -53,7 +56,7 @@ class GameServer:
             "packet_type": packet_type,
             "player_id": "SERVER",
             "contents": contents if contents is not None else {},
-            "timestamp": int(__import__("time").time()),
+            "timestamp": int(time.time()),
         }
 
     def send_packet(self, sock: socket.socket, packet_type: str, contents: object = None) -> None:
@@ -107,40 +110,39 @@ class GameServer:
             del self.players[player_index]
 
         if player_index is not None:
-            remaining = [p for p in self.players.values() if p in self.connections]
-            if remaining and self.state not in ("WAITING_FOR_PLAYERS", "GAME_OVER"):
-                self.send_packet(remaining[0], "GAME_OVER", {
-                    "winner": 1 - player_index,
-                    "reason": "opponent disconnected",
-                    "hits": {},
-                    "misses": {},
-                })
-                print(f"Player {2 - player_index} wins by disconnect")
-            self.reset_match(keep_connections=True)
+            self.disconnected_players[player_index] = time.monotonic() + RECONNECT_TIMEOUT
+            self.broadcast("OPPONENT_DISCONNECTED", {
+                "player_id": player_index,
+                "reconnect_timeout": RECONNECT_TIMEOUT,
+            })
+            print(
+                f"Player {player_index + 1} disconnected; "
+                f"allowing {RECONNECT_TIMEOUT} seconds to reconnect"
+            )
 
-    def reset_match(self, keep_connections: bool = True) -> None:
+    def reset_match(self) -> None:
         self.state = "WAITING_FOR_PLAYERS"
         self.boards = {0: Board(), 1: Board()}
         self.placed_ships = {0: set(), 1: set()}
         self.active_player = None
+        self.match_id = None
+        self.disconnected_players.clear()
+        self.players.clear()
+        for connection in self.connections.values():
+            connection.player_index = None
 
-        if keep_connections:
-            remaining = [sock for sock in self.players.values() if sock in self.connections]
-            self.players.clear()
-            if remaining:
-                sock = remaining[0]
-                self.players[0] = sock
-                self.connections[sock].player_index = 0
-            else:
-                self.match_id = None
+    def expire_match(self) -> None:
+        for sock in list(self.players.values()):
+            self.send_packet(sock, "MATCH_EXPIRED", {
+                "message": "The reconnect window expired; this match has ended.",
+            })
+        self.reset_match()
 
-        if keep_connections and len(self.players) == 1:
-            player_index, sock = next(iter(self.players.items()))
-            if sock in self.connections:
-                self.send_packet(sock, "CONN_WAIT", {
-                    "match_id": self.match_id,
-                    "player_id": player_index,
-                })
+    def expire_disconnected_players(self) -> None:
+        now = time.monotonic()
+        if any(deadline <= now for deadline in self.disconnected_players.values()):
+            print("A player's reconnect window expired; ending the match")
+            self.expire_match()
 
     def receive(self, key: selectors.SelectorKey, mask: int) -> None:
         sock = key.fileobj
@@ -158,6 +160,8 @@ class GameServer:
             if recv_data:
                 connection.inb.extend(recv_data)
                 self.process_input_buffer(sock, connection)
+                if sock not in self.connections:
+                    return
             else:
                 self.close_connection(sock)
                 return
@@ -185,6 +189,8 @@ class GameServer:
                 self.send_error(sock, "Malformed JSON packet")
                 continue
             self.process_packet(sock, connection, packet)
+            if sock not in self.connections:
+                return
 
     def process_packet(self, sock: socket.socket, connection: Connection, packet: dict) -> None:
         if not isinstance(packet, dict):
@@ -202,6 +208,7 @@ class GameServer:
 
         if connection.player_index is None:
             if packet_type == "CONNECT":
+                self.expire_disconnected_players()
                 self.handle_connect(sock, connection, contents)
             else:
                 self.send_error(sock, "Send CONNECT with a five-digit match ID first")
@@ -234,13 +241,6 @@ class GameServer:
             })
             return
 
-        if len(self.players) >= 2:
-            self.send_packet(sock, "ERROR", {
-                "message": "Match is full",
-                "retryable": False,
-            })
-            return
-
         if self.match_id is None:
             self.match_id = match_id
         elif match_id != self.match_id:
@@ -250,12 +250,40 @@ class GameServer:
             })
             return
 
-        player_index = 0 if 0 not in self.players else 1
+        reconnecting_index = next(
+            (
+                index
+                for index, deadline in self.disconnected_players.items()
+                if deadline > time.monotonic()
+            ),
+            None,
+        )
+        if reconnecting_index is not None:
+            player_index = reconnecting_index
+            del self.disconnected_players[player_index]
+        else:
+            available_indexes = (
+                {0, 1}
+                - set(self.players)
+                - set(self.disconnected_players)
+            )
+            if not available_indexes:
+                self.send_packet(sock, "ERROR", {
+                    "message": "Match is full",
+                    "retryable": False,
+                })
+                return
+            player_index = min(available_indexes)
+
         connection.player_index = player_index
         self.players[player_index] = sock
         print(f"Player {player_index + 1} joined match {self.match_id} from {connection.addr}")
 
-        if len(self.players) == 1:
+        if self.state == "WAITING_FOR_PLAYERS" and len(self.players) == 2:
+            self.start_match()
+            return
+
+        if self.state == "WAITING_FOR_PLAYERS":
             self.state = "WAITING_FOR_PLAYERS"
             self.send_packet(sock, "CONN_WAIT", {
                 "match_id": self.match_id,
@@ -263,6 +291,19 @@ class GameServer:
             })
             return
 
+        self.send_packet(sock, "CONN_CONFIRM", {
+            "match_id": self.match_id,
+            "player_id": player_index,
+            "reconnected": True,
+        })
+        self.send_player_state(sock, player_index)
+        for index, player_socket in self.players.items():
+            if index != player_index:
+                self.send_packet(player_socket, "OPPONENT_RECONNECTED", {
+                    "player_id": player_index,
+                })
+
+    def start_match(self) -> None:
         self.state = "SHIP_PLACEMENT"
         self.active_player = 1
         for index, player_socket in self.players.items():
@@ -270,12 +311,68 @@ class GameServer:
                 "match_id": self.match_id,
                 "player_id": index,
             })
-        self.broadcast("GAME_START", {
+            self.send_player_state(player_socket, index)
+
+    def player_placements(self, player_index: int) -> list[dict]:
+        placements = []
+        for ship_name, cells in self.boards[player_index].ships.items():
+            rows = [row for row, _ in cells]
+            cols = [col for _, col in cells]
+            vertical = len(set(rows)) > 1
+            placements.append({
+                "ship": ship_name,
+                "coordinates": {"row": min(rows), "col": min(cols)},
+                "orientation": "vertical" if vertical else "horizontal",
+            })
+        return placements
+
+    def send_player_state(self, sock: socket.socket, player_index: int) -> None:
+        contents = {
             "board_size": BOARD_SIZE,
             "active_player": self.active_player,
             "ships": [{"name": name, "length": length} for name, length in SHIPS],
-            "message": "Place all ships; Player 2 takes the first turn",
-        })
+            "placed_ships": self.player_placements(player_index),
+            "previous_guesses": [
+                {
+                    "row": row,
+                    "col": col,
+                    "result": (
+                        "hit"
+                        if any(
+                            (row, col) in cells
+                            for cells in self.boards[player_index].ships.values()
+                        )
+                        else "miss"
+                    ),
+                }
+                for row, col in sorted(self.boards[1 - player_index].guesses)
+            ],
+            "incoming_shots": [
+                {
+                    "row": row,
+                    "col": col,
+                    "result": (
+                        "hit"
+                        if any(
+                            (row, col) in cells
+                            for cells in self.boards[player_index].ships.values()
+                        )
+                        else "miss"
+                    ),
+                }
+                for row, col in sorted(self.boards[player_index].guesses)
+            ],
+        }
+        if self.state == "SHIP_PLACEMENT":
+            contents["message"] = "Place all ships; Player 2 takes the first turn"
+            self.send_packet(sock, "GAME_START", contents)
+        elif self.state == "PLAYING":
+            self.send_packet(sock, "SHIPS_PLACED", contents)
+        else:
+            self.send_packet(sock, "CONN_WAIT", {
+                "match_id": self.match_id,
+                "player_id": player_index,
+            })
 
     def handle_place_ship(self, sock: socket.socket, connection: Connection, contents: dict) -> None:
         if self.state != "SHIP_PLACEMENT":
@@ -351,6 +448,9 @@ class GameServer:
         if connection.player_index != self.active_player:
             self.send_error(sock, "Not your turn")
             return
+        if self.disconnected_players:
+            self.send_error(sock, "Waiting for the other player to reconnect")
+            return
 
         coordinates = contents.get("coordinates", contents)
         if not isinstance(coordinates, dict):
@@ -393,7 +493,7 @@ class GameServer:
                 ),
             })
             print(f"Player {shooter + 1} wins")
-            self.reset_match(keep_connections=False)
+            self.reset_match()
             return
 
         self.active_player = target
@@ -417,6 +517,7 @@ class GameServer:
     def run(self) -> None:
         try:
             while True:
+                self.expire_disconnected_players()
                 events = self.selector.select(timeout=1)
                 for key, mask in events:
                     if key.data is None:
