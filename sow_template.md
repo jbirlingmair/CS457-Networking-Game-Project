@@ -3,7 +3,7 @@
 **Student Name:** Jack Birlingmar  
 **Date:** 2026-09-21
 **Course:** CS 457 - Computer Networks  
-**Target Server Domain:** `server.birlingmair.edu`
+**Target Server Domain:** `server.johnbmr.edu`
 
 \---
 
