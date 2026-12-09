@@ -18,6 +18,11 @@
 | `ERROR` | Server -> Client | Server tells the client that there is an error, like bad guess, garbled message, or other error. |
 | `DISCONNECT` | Client -> Server | The clients informs the server of an intentional disconnect. |
 | `GAME_OVER` | Server -> Client | The server informs the client that the game is over, how many hits/misses they had, and who won. |
+| `OPPONENT_DISCONNECTED` | Server -> Client | Notifies the connected player that their opponent has 90 seconds to reconnect using the same match ID. Turns pause during the reconnect window. |
+| `OPPONENT_RECONNECTED` | Server -> Client | Notifies the connected player that the opponent has rejoined. |
+| `MATCH_EXPIRED` | Server -> Client | Ends the match without a winner when the reconnect window expires. |
+
+When a player reconnects with the same match ID before the deadline, the server restores that player's slot and sends the current phase. `GAME_START` and `SHIPS_PLACED` include `placed_ships`, `previous_guesses`, and `incoming_shots` so the client can restore both board views. The authoritative boards, placements, guesses, and active player remain on the server while disconnected.
 
 # Concrete Message Example
 ```json

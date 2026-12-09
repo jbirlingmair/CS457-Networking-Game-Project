@@ -25,6 +25,7 @@
 ### 1.2 Core Game Rules \& Win/Draw Conditions
 
 * **Turn Mechanics:** The first client to connect sets a five-digit match ID. The second client must enter that same ID to join the match. After both players place all their ships, Player 2 takes the first turn, and the players alternate turns.
+* **Disconnect Recovery:** A disconnected player has 90 seconds to reconnect using the same match ID. The server preserves both boards, placement progress, guesses, and turn state during that window. If the player does not reconnect in time, the match ends without a winner.
 * **Victory Condition:** Once the round starts, it continues until one player's ships' tiles are all "hit." This player loses and the other player wins.
 * **Draw/Tie Condition:** The game ends immediately upon all of one's ships being sunk. As this is turn based and sequential within the round, this means exactly one player can get to the winning condition at a time. There will not be any draws.
 
